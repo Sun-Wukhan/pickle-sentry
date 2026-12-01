@@ -183,6 +183,46 @@ Honest accounting of what the change did and did not do:
   for all tools are in `fixtures-results-050.json` alongside this run's
   other outputs.
 
+## Re-run after the invoked-ML-global rule (2026-11-30, unreleased)
+
+Added `PICKLE-INVOKED-ML-GLOBAL` (critical): a pickle that *invokes* a
+`torch.*` / `numpy.*` global via REDUCE / NEWOBJ / INST is flagged unless
+the global is one of the standard tensor/array reconstruction entry
+points (`torch._utils._rebuild_tensor_v2`, `torch.storage.TypedStorage`,
+`numpy.dtype`, `numpy._core.multiarray._reconstruct`, and peers) — those
+are how every legitimate tensor/array pickle is built. A mere reference
+to a torch/numpy global stays below high; that precision, the
+reconstruction carve-out, and a never-executed canary are covered by
+tests (tests/test_invoked_ml.py, 35 new tests; 148 total). Same corpus,
+same criteria, pickle-sentry column only:
+
+| pickle-sentry | Malicious caught | Benign falsely flagged |
+|---|---:|---:|
+| 0.4.0 | 71 / 96 | 5 / 24 |
+| 0.4.1 | 75 / 96 | 5 / 24 |
+| 0.5.0 | 76 / 96 | 5 / 24 |
+| + invoked-ML rule | **88 / 96** | 5 / 24 |
+
+Honest accounting:
+
+- **Newly caught: exactly 12 files, all via the new rule** — the ten
+  torch/numpy GHSA fixtures named in the 0.5.0 section
+  (`GHSA-4r9r`, `GHSA-4whj`, `GHSA-86cj`, `GHSA-f4x7`, `GHSA-f745`,
+  `GHSA-h3qp`, `GHSA-jhph`, `GHSA-r8g5`, `GHSA-vr7h`, `GHSA-vv6j`) plus
+  `malicious17` (`torch._inductor.codecache.compile_file`) and
+  `malicious22` (`numpy.testing._private.utils.runstring`), which invoke
+  the same class and were previously counted under category 3.
+- **Zero regressions and no new false flags**: per-file diff against the
+  0.5.0 results shows no file flipping flagged → clean, and the benign
+  false-flag set is the identical five files, all still flagged by the
+  pre-existing `PICKLE-REDUCE-CALLABLE` rule — none by the new rule.
+- **Still missed (8)**: the five damaged/encrypted zip variants (the
+  tolerant raw zip reader is still future work), `bad_pytorch.pt`
+  (a PNG-disguised file, not a pickle stream), `malicious6`
+  (invokes `requests.api.get`, not an ML global), and
+  `sys_module_override_sploit.pkl` (the builtins stack-chain shape,
+  still not modelled — a stated limitation, not a silent one).
+
 ## Reproducing
 
 Clone the three repos at the versions above, copy their fixture files,

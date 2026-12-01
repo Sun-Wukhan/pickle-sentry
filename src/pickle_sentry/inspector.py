@@ -55,6 +55,44 @@ INVOKED_DANGEROUS_GLOBALS = {
     "test.support.script_helper.assert_python_failure",
 }
 
+# ML-library globals (torch.* / numpy.*): routine ONLY when they are the
+# standard data-reconstruction entry points below — the globals a legitimate
+# tensor / array pickle invokes to rebuild its data (tensor storage, dtype,
+# array reconstruction). Any OTHER torch/numpy global a pickle *invokes* via
+# REDUCE / NEWOBJ / INST is code execution surface, not data reconstruction:
+# the published bypass class (Picklescan GHSA fixtures) reaches command /
+# code execution through exactly such entry points, e.g.
+#   torch.utils.collect_env.run / .run_and_read_all   (runs shell commands)
+#   torch.utils.bottleneck.__main__.run_cprofile / .run_autograd_prof
+#   torch.jit.unsupported_tensor_ops.execWrapper      (exec)
+#   torch._inductor.codecache.compile_file            (compiles code)
+#   torch.utils._config_module.ConfigModule.load_config
+#   torch.fx.experimental.symbolic_shapes.ShapeEnv.evaluate_guards_expression
+#   torch._dynamo.guards.GuardBuilder.get
+#   torch.utils.data.datapipes.utils.decoder.basichandlers
+#   numpy.testing._private.utils.runstring            (evaluates a string)
+#   numpy.f2py.crackfortran.getlincoef
+# Like INVOKED_DANGEROUS_GLOBALS, these are judged against the invoked set
+# alone — a mere reference to a torch/numpy global is never flagged.
+ML_GLOBAL_PREFIXES = ("torch.", "numpy.")
+
+ML_RECONSTRUCTION_GLOBALS = {
+    # torch tensor / parameter reconstruction
+    "torch._utils._rebuild_tensor", "torch._utils._rebuild_tensor_v2",
+    "torch._utils._rebuild_parameter",
+    "torch._utils._rebuild_parameter_with_state",
+    "torch._utils._rebuild_meta_tensor_no_storage",
+    "torch._utils._rebuild_wrapper_subclass",
+    "torch.storage.TypedStorage", "torch.TypedStorage",
+    "torch.storage.UntypedStorage", "torch.UntypedStorage",
+    "torch.jit._pickle.build_intlist",
+    # numpy array reconstruction
+    "numpy.dtype", "numpy.ndarray",
+    "numpy.core.multiarray._reconstruct", "numpy._core.multiarray._reconstruct",
+    "numpy.core.multiarray.scalar", "numpy._core.multiarray.scalar",
+    "numpy.core.numeric._frombuffer", "numpy._core.numeric._frombuffer",
+}
+
 # Modules whose mere import inside a pickle is a strong smell.
 DANGEROUS_MODULES = {"os", "posix", "nt", "subprocess", "pty", "commands",
                       "socket", "shutil", "runpy", "ctypes"}
@@ -361,6 +399,9 @@ def _judge(analysis: _Analysis, path: str,
                              and g not in dangerous_referenced})
     invoked_dangerous = sorted({g for g in invoked
                                 if g in INVOKED_DANGEROUS_GLOBALS})
+    ml_invoked = sorted({g for g in invoked
+                         if g.startswith(ML_GLOBAL_PREFIXES)
+                         and g not in ML_RECONSTRUCTION_GLOBALS})
     unknown_invoked = sorted({g for g in invoked
                               if g not in DANGEROUS_GLOBALS
                               and g not in INVOKED_DANGEROUS_GLOBALS
@@ -406,6 +447,23 @@ def _judge(analysis: _Analysis, path: str,
                      "this file executes code. Treat as malicious unless you "
                      "created it yourself."),
             evidence=", ".join(invoked_dangerous),
+            cve="CVE-2026-57845",
+        ))
+
+    if ml_invoked:
+        findings.append(Finding(
+            rule_id="PICKLE-INVOKED-ML-GLOBAL",
+            severity="critical",
+            path=path, line=None,
+            message=("Pickle invokes torch/numpy global(s) via REDUCE/NEWOBJ "
+                     f"({', '.join(ml_invoked)}) that are not standard "
+                     "tensor/array reconstruction entry points. Invoked ML "
+                     "globals run library code paths — profilers, config "
+                     "loaders, exec wrappers and string evaluators in this "
+                     "class execute commands or code (the torch/numpy GHSA "
+                     "bypass class). Loading this file executes code. Treat "
+                     "as malicious unless you created it yourself."),
+            evidence=", ".join(ml_invoked),
             cve="CVE-2026-57845",
         ))
 

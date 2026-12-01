@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.0 — 2026-11-30
+
+Torch/numpy invocation detection: the class the 0.5.0 benchmark left
+open (payloads invoking `torch.*` / `numpy.*` globals scored medium
+only, because both prefixes sat in the benign list).
+
+- New rule `PICKLE-INVOKED-ML-GLOBAL` (critical): a torch/numpy global
+  is flagged only when a pickle actually *invokes* it via REDUCE /
+  NEWOBJ / INST, and only when it is not one of the standard
+  tensor/array reconstruction entry points
+  (`torch._utils._rebuild_tensor_v2`, `torch._utils._rebuild_parameter`,
+  `torch.storage.TypedStorage`, `torch.jit._pickle.build_intlist`,
+  `numpy.dtype`, `numpy._core.multiarray._reconstruct`,
+  `numpy._core.numeric._frombuffer`, and peers). A mere reference to a
+  torch/numpy global is NOT flagged high. Invoked non-reconstruction ML
+  globals run library code paths — profilers, config loaders, exec
+  wrappers and string evaluators in the published GHSA bypass class
+  execute commands or code when called.
+- 35 new tests (tests/test_invoked_ml.py), all payloads hand-built byte
+  strings that are never unpickled: for each of the 12 corpus target
+  globals, an invoking payload is flagged critical and a referencing
+  payload is not flagged high; reconstruction globals invoked stay below
+  high; plus a STACK_GLOBAL variant and a canary. 148 tests total.
+- Benchmark re-run on the same corpus (docs/BENCHMARK.md): 76 → 88 of
+  96 malicious caught (exactly the 12 torch/numpy files), benign false
+  flags unchanged at 5/24 (identical five files, none from the new
+  rule), zero regressions, zero errors. Still missed: the five
+  damaged/encrypted zip variants, the PNG-disguised `bad_pytorch.pt`,
+  `malicious6` (invokes `requests.api.get`), and the builtins
+  stack-chain PoC — all outside this change's scope, stated plainly in
+  the benchmark doc.
+
 ## 0.5.0 — 2026-11-27
 
 GHSA-class detection: innocuous-looking stdlib globals that execute
