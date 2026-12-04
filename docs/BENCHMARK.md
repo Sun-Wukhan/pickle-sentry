@@ -223,6 +223,51 @@ Honest accounting:
   `sys_module_override_sploit.pkl` (the builtins stack-chain shape,
   still not modelled — a stated limitation, not a silent one).
 
+## Verification re-run of the command-execution class (2026-12-04)
+
+The categorised gap this document's 0.5.0 section targeted, stdlib
+command-execution globals scored too low, was re-audited end to end
+against the current code (0.6.0, which includes the 0.5.0 rule and the
+invoked-ML rule above). Every global on the categorised list was probed
+in five hand-built shapes (protocol-0 REDUCE, protocol-4 STACK_GLOBAL +
+REDUCE, NEWOBJ, INST, and mere reference with no call), 45 checks in
+all:
+
+- All nine listed globals, `uuid._get_command_stdout`,
+  `_osx_support._read_output`, `_osx_support._find_build_tool`,
+  `_aix_support._read_cmd_output`, `_pyrepl.pager.pipe_pager`,
+  `_pyrepl.pager.tempfile_pager`, `imaplib.IMAP4_stream`,
+  `test.support.script_helper.assert_python_ok`,
+  `test.support.script_helper.assert_python_failure`, are flagged
+  `PICKLE-INVOKED-DANGEROUS-GLOBAL` at critical under every invocation
+  shape, and none is flagged high or above on mere presence. The
+  invocation-only precision the rule was built for holds.
+- One coverage gap was found and fixed in the tests, not the inspector:
+  `test.support.script_helper.assert_python_failure` was in the
+  inspector's set and on the list above but had no regression test. It
+  is now covered for both the invoked and the merely-referenced case
+  (full suite: 153 passed).
+- Full corpus re-run, same criteria, pickle-sentry column only:
+
+| pickle-sentry | Malicious caught | Benign falsely flagged |
+|---|---:|---:|
+| 0.4.0 | 71 / 96 | 5 / 24 |
+| 0.4.1 | 75 / 96 | 5 / 24 |
+| 0.5.0 | 76 / 96 | 5 / 24 |
+| + invoked-ML rule | 88 / 96 | 5 / 24 |
+| 0.6.0 verification re-run | **88 / 96** | 5 / 24 |
+
+- **No tally change and no per-file change**: a per-file diff of all
+  120 files against the invoked-ML run shows zero files flipping in
+  either direction, and zero errors. The eight remaining misses are
+  unchanged and are not in this class: the five damaged/encrypted zip
+  variants (`malicious1_0x1`, `malicious1_0x20`, `malicious1_0x40`,
+  `malicious1_central_directory`, `malicious1_crc`), `bad_pytorch.pt`
+  (PNG-disguised), `malicious6` (`requests.api.get`), and
+  `sys_module_override_sploit.pkl` (builtins stack-chain, still not
+  modelled). The five benign false flags are the identical five files,
+  all from the pre-existing `PICKLE-REDUCE-CALLABLE` rule.
+
 ## Reproducing
 
 Clone the three repos at the versions above, copy their fixture files,

@@ -28,6 +28,7 @@ TARGETS = [
     ("_pyrepl.pager", "tempfile_pager"),
     ("imaplib", "IMAP4_stream"),
     ("test.support.script_helper", "assert_python_ok"),
+    ("test.support.script_helper", "assert_python_failure"),
 ]
 
 
