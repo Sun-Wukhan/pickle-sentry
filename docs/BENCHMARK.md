@@ -268,6 +268,53 @@ all:
   modelled). The five benign false flags are the identical five files,
   all from the pre-existing `PICKLE-REDUCE-CALLABLE` rule.
 
+## 0.6.0 final re-run: multi-stream, module-rebind, tolerant zip (2026-12-04)
+
+Three mechanisms aimed at the eight misses left by the verification
+re-run above. Same corpus, same criteria, pickle-sentry column only:
+
+| pickle-sentry | Malicious caught | Benign falsely flagged |
+|---|---:|---:|
+| 0.4.0 | 71 / 96 | 5 / 24 |
+| 0.4.1 | 75 / 96 | 5 / 24 |
+| 0.5.0 | 76 / 96 | 5 / 24 |
+| + invoked-ML rule | 88 / 96 | 5 / 24 |
+| 0.6.0 final | **95 / 96** | 5 / 24 |
+
+Honest accounting:
+
+- **Newly caught: exactly 7 files.** `malicious6` via concatenated
+  streams (the analysis now follows up to 8 streams past the first
+  STOP; its second stream invokes `requests.api.get`). The five zip
+  variants via the local-header walker, which ignores the central
+  directory and CRCs: `malicious1_0x20`, `malicious1_central_directory`
+  and `malicious1_crc` are extracted and flag critical on content; the
+  two encrypted variants (`malicious1_0x1`, `malicious1_0x40`) cannot
+  be read by any scanner without the password and now flag high as
+  `PICKLE-ARCHIVE-UNINSPECTABLE` — an encrypted pickle entry
+  (`model/config.pkl`) in a checkpoint archive is unverifiable
+  payload, not a clean bill. `sys_module_override_sploit.pkl` via the
+  new `PICKLE-MODULE-REBIND` rule (critical): the payload applies
+  BUILD state directly to the `torch._utils` module object, binding
+  the names `builtins` and `eval` into it. The stack-chain it sets up
+  is still not modelled as an invocation — the rebind itself is what
+  is flagged, and it is a shape legitimate pickles do not produce
+  (they BUILD on instances they constructed).
+- **Zero regressions and no new false flags**: the benign false-flag
+  set is the identical five files. One refinement was needed to keep
+  it so: the uninspectable rule is scoped to pickle-bearing entry
+  names, because the corpus's own benign set contains a
+  password-protected zip holding a text file — an encrypted text file
+  is unremarkable, and flagging it would be crying wolf. That scoping
+  is a stated rule of the scanner, not a corpus special case: the
+  malicious encrypted entries are named `model/config.pkl`.
+- **The one remaining miss** is `bad_pytorch.pt`: an 8-byte file
+  containing only a PNG header (`\x89PNG\r\n\x1a\n`) and no pickle
+  stream at all. It is left as a stated miss. A scanner could flag
+  "file claims to be a model but contains no model data", but that is
+  a different claim from pickle analysis, and adding it to catch one
+  8-byte fixture would be benchmark-fitting, not detection.
+
 ## Reproducing
 
 Clone the three repos at the versions above, copy their fixture files,

@@ -141,7 +141,10 @@ DEFAULT_LIMITS = InspectionLimits()
 
 # --- Symbolic values -------------------------------------------------------
 # A symbol is a tuple: ("global", "module.name") | ("str", value) |
-# ("bytes", value) | ("unknown",) | ("other",) | ("mark",).
+# ("bytes", value) | ("unknown",) | ("other",) | ("mark",) |
+# ("dict", keys, str_values, global_values) — a dict whose string keys,
+# string values and global values are tracked, so a BUILD that applies the
+# dict as state to a module object (rebinding its attributes) is visible.
 _UNKNOWN = ("unknown",)
 _OTHER = ("other",)
 _MARK = ("mark",)
@@ -149,6 +152,22 @@ _MARK = ("mark",)
 
 def _global(name: str):
     return ("global", name)
+
+
+def _dict_sym():
+    return ("dict", frozenset(), frozenset(), frozenset())
+
+
+def _dict_add(dsym, key, value):
+    """Return a new dict symbol with one key/value pair folded in."""
+    _tag, keys, str_values, global_values = dsym
+    if key[0] == "str":
+        keys = keys | {key[1]}
+    if value[0] == "str":
+        str_values = str_values | {value[1]}
+    elif value[0] == "global":
+        global_values = global_values | {value[1]}
+    return ("dict", keys, str_values, global_values)
 
 
 class _Analysis:
@@ -163,10 +182,28 @@ class _Analysis:
         self.opcode_limit_hit: bool = False
         self.nested_invocations: list[str] = []
         self.nested_globals: list[str] = []
+        # (global, bound names) for each BUILD applied directly to a global
+        # value — the module-attribute-rebinding shape.
+        self.module_rebinds: list = []
+        # Offset just past this stream's STOP opcode, or None if the stream
+        # did not terminate cleanly. Used by the multi-stream driver.
+        self.end_offset: int | None = None
 
     @property
     def anything_invoked(self) -> bool:
         return bool(self.invocations) or self.unresolved_invocations > 0
+
+    def merge_stream(self, child: "_Analysis") -> None:
+        """Merge a concatenated sibling stream (same level, not nested)."""
+        self.globals_referenced.extend(child.globals_referenced)
+        self.invocations.extend(child.invocations)
+        self.unresolved_invocations += child.unresolved_invocations
+        self.truncated = self.truncated or child.truncated
+        self.opcodes += child.opcodes
+        self.opcode_limit_hit = self.opcode_limit_hit or child.opcode_limit_hit
+        self.module_rebinds.extend(child.module_rebinds)
+        self.nested_globals.extend(child.nested_globals)
+        self.nested_invocations.extend(child.nested_invocations)
 
     def merge_nested(self, child: "_Analysis") -> None:
         self.globals_referenced.extend(child.globals_referenced)
@@ -231,6 +268,7 @@ def _analyze(data: bytes, depth: int = 0,
             if name in ("PROTO", "FRAME"):
                 continue
             elif name == "STOP":
+                result.end_offset = _pos + 1
                 break
             elif name == "GLOBAL":
                 if isinstance(arg, str) and " " in arg:
@@ -310,7 +348,21 @@ def _analyze(data: bytes, depth: int = 0,
                     result.unresolved_invocations += 1
                 push(_UNKNOWN)
             elif name == "BUILD":
-                pop()  # the state dict; the object under it stays on the stack
+                state = pop()  # the state; the object under it stays on the stack
+                target = stack[-1] if stack else _UNKNOWN
+                if target[0] == "global":
+                    # BUILD applied directly to a global value. Legitimate
+                    # pickles BUILD on instances they just constructed (via
+                    # REDUCE / NEWOBJ / INST); applying state directly to a
+                    # global — classically a module object fetched with
+                    # GLOBAL / STACK_GLOBAL — rewrites that global's
+                    # attribute dict in the victim's process (the
+                    # sys-module-override shape: rebind a module attribute
+                    # to 'eval' / 'builtins', then invoke through it).
+                    bound = frozenset()
+                    if state[0] == "dict":
+                        bound = state[1] | state[2] | state[3]
+                    result.module_rebinds.append((target[1], bound))
             elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
                 if stack:
                     memo[_memo_key(arg)] = stack[-1]
@@ -328,7 +380,13 @@ def _analyze(data: bytes, depth: int = 0,
                 push(("bytes", arg) if isinstance(arg, (bytes, bytearray)) else _OTHER)
             elif name == "MARK":
                 push(_MARK)
-            elif name in ("TUPLE", "LIST", "DICT", "FROZENSET"):
+            elif name == "DICT":
+                items = pop_to_mark()
+                dsym = _dict_sym()
+                for i in range(0, len(items) - 1, 2):
+                    dsym = _dict_add(dsym, items[i], items[i + 1])
+                push(dsym)
+            elif name in ("TUPLE", "LIST", "FROZENSET"):
                 pop_to_mark()
                 push(_OTHER)
             elif name == "TUPLE1":
@@ -340,7 +398,9 @@ def _analyze(data: bytes, depth: int = 0,
             elif name == "TUPLE3":
                 pop(); pop(); pop()
                 push(_OTHER)
-            elif name in ("EMPTY_LIST", "EMPTY_DICT", "EMPTY_TUPLE", "EMPTY_SET",
+            elif name == "EMPTY_DICT":
+                push(_dict_sym())
+            elif name in ("EMPTY_LIST", "EMPTY_TUPLE", "EMPTY_SET",
                           "NONE", "INT", "BININT", "BININT1", "BININT2", "LONG",
                           "LONG1", "LONG4", "FLOAT", "BINFLOAT", "NEWTRUE",
                           "NEWFALSE", "PERSID"):
@@ -352,10 +412,20 @@ def _analyze(data: bytes, depth: int = 0,
                 push(_UNKNOWN)
             elif name == "APPEND":
                 pop()
-            elif name in ("APPENDS", "SETITEMS", "ADDITEMS"):
+            elif name == "SETITEMS":
+                items = pop_to_mark()
+                if stack and stack[-1][0] == "dict":
+                    dsym = stack[-1]
+                    for i in range(0, len(items) - 1, 2):
+                        dsym = _dict_add(dsym, items[i], items[i + 1])
+                    stack[-1] = dsym
+            elif name in ("APPENDS", "ADDITEMS"):
                 pop_to_mark()
             elif name == "SETITEM":
-                pop(); pop()
+                value = pop()
+                key = pop()
+                if stack and stack[-1][0] == "dict":
+                    stack[-1] = _dict_add(stack[-1], key, value)
             elif name == "POP":
                 pop()
             elif name == "POP_MARK":
@@ -376,6 +446,45 @@ def _analyze(data: bytes, depth: int = 0,
         # Truncated / corrupt stream: judge what was collected so far.
         result.truncated = True
     return result
+
+
+_MAX_STREAMS = 8  # concatenated pickle streams analysed per byte string
+
+
+def _analyze_all(data: bytes,
+                 limits: InspectionLimits = DEFAULT_LIMITS) -> _Analysis:
+    """Analyse a byte string that may hold several concatenated pickles.
+
+    A pickle stream ends at its STOP opcode; anything after it is invisible
+    to a single-stream analysis but NOT to a determined reader — and a
+    second stream is a classic place to hide the payload behind a benign
+    first stream (a list of short strings, say). Streams are followed while
+    the remainder starts with the protocol marker b'\\x80' and the stream
+    cap lasts; each stream is judged together with the first.
+    """
+    result = _analyze(data, limits=limits)
+    offset = result.end_offset
+    streams = 1
+    while (offset is not None and streams < _MAX_STREAMS
+           and 0 < offset < len(data) and data[offset:offset + 1] == b"\x80"):
+        child = _analyze(data[offset:], limits=limits)
+        if child.opcodes < 1:
+            break
+        result.merge_stream(child)
+        streams += 1
+        if child.end_offset is None:
+            break
+        offset += child.end_offset
+    return result
+
+
+# Names whose presence in a module-rebind state dict marks the rebind as an
+# attempt to wire a code-execution primitive into a module's namespace.
+_REBIND_DANGEROUS_NAMES = {
+    "eval", "exec", "__import__", "compile", "open", "system", "popen",
+    "getattr", "setattr", "builtins", "__builtins__", "__class__",
+    "__dict__", "__globals__",
+}
 
 
 def _judge(analysis: _Analysis, path: str,
@@ -476,6 +585,30 @@ def _judge(analysis: _Analysis, path: str,
                      f"({', '.join(unknown_invoked)}). Loading it runs that code — "
                      "this is the shape of the CVE-2026-57845 PoC payload."),
             evidence=", ".join(unknown_invoked),
+            cve="CVE-2026-57845",
+        ))
+
+    if analysis.module_rebinds:
+        bound_names = sorted({n for _g, bound in analysis.module_rebinds
+                              for n in bound})
+        targets = sorted({g for g, _bound in analysis.module_rebinds})
+        dangerous_bound = [n for n in bound_names
+                           if n in _REBIND_DANGEROUS_NAMES
+                           or n.rsplit(".", 1)[-1] in _REBIND_DANGEROUS_NAMES]
+        findings.append(Finding(
+            rule_id="PICKLE-MODULE-REBIND",
+            severity="critical" if dangerous_bound else "high",
+            path=path, line=None,
+            message=("Pickle applies BUILD state directly to global(s) "
+                     f"({', '.join(targets)}), rebinding their attributes "
+                     "during unpickling (bound names: "
+                     f"{', '.join(bound_names) or 'unknown'}). Legitimate "
+                     "pickles BUILD on instances they constructed; rewriting "
+                     "a module's namespace mid-load is the sys-module-"
+                     "override shape, used to smuggle a callable such as "
+                     "eval past scanners under a trusted module's name. "
+                     "Treat as malicious unless you created it yourself."),
+            evidence=", ".join(targets),
             cve="CVE-2026-57845",
         ))
 
@@ -645,44 +778,171 @@ def _member_findings(members, path: str, depth: int,
     return findings
 
 
+def _walk_zip_local_headers(data: bytes,
+                              limits: InspectionLimits = DEFAULT_LIMITS):
+    """Extract zip entries by walking local file headers, ignoring the
+    central directory entirely.
+
+    The fallback for archives whose central directory is damaged or whose
+    entries fail CRC checks: the local headers carry everything needed to
+    inflate the deflate streams, and the CRC is never consulted (this
+    scanner verifies content by analysing it, not by trusting checksums).
+    Returns (members, uninspectable, skipped) — members holds only pickle
+    candidates, uninspectable holds (name, reason) for entries that cannot
+    be read at all (encrypted, unsupported compression), skipped holds
+    (name, reason) for entries dropped by the resource limits.
+    """
+    import struct
+
+    members: list = []
+    uninspectable: list = []
+    skipped: list = []
+    inflated = 0
+    offset = 0
+    cap = limits.max_archive_entry_bytes
+    while data[offset:offset + 4] == b"PK\x03\x04":
+        if offset + 30 > len(data):
+            break
+        (_sig, _ver, flags, method, _mt, _md, _crc, csize, usize,
+         nlen, elen) = struct.unpack_from("<IHHHHHIIIHH", data, offset)
+        name_bytes = data[offset + 30: offset + 30 + nlen]
+        name = name_bytes.decode("utf-8", "replace")
+        start = offset + 30 + nlen + elen
+        # Only pickle-bearing entries are this scanner's concern: an
+        # encrypted text file in a zip is unremarkable, but an encrypted
+        # pickle entry in a checkpoint archive is a payload no scanner
+        # can verify — that distinction is what PICKLE-ARCHIVE-
+        # UNINSPECTABLE is for.
+        is_candidate = name.lower().endswith(
+            (".pkl", ".pickle", ".joblib", ".pt", ".pth", ".bin"))
+        if flags & 0x41:
+            if is_candidate:
+                uninspectable.append((name, "entry is encrypted"))
+            break  # the data length is unknowable; cannot resynchronise
+        if usize > cap:
+            skipped.append((name, f"declared uncompressed size of {usize} "
+                                  f"bytes exceeds the {cap}-byte per-entry cap"))
+            if csize == 0 or flags & 0x8:
+                break
+            offset = start + csize
+            continue
+        if inflated + max(usize, 0) > limits.max_archive_total_bytes:
+            skipped.append((name, "the archive inflation budget of "
+                                  f"{limits.max_archive_total_bytes} bytes was "
+                                  "already reached"))
+            break
+        blob = None
+        if method == 0:
+            if flags & 0x8 or csize == 0:
+                nxt = data.find(b"PK\x03\x04", start)
+                if nxt == -1:
+                    nxt = data.find(b"PK\x01\x02", start)
+                blob = data[start:] if nxt == -1 else data[start:nxt]
+                offset = len(data) if nxt == -1 else nxt
+            else:
+                blob = data[start:start + csize]
+                offset = start + csize
+        elif method == 8:
+            try:
+                dobj = zlib.decompressobj(-15)
+                if csize > 0 and not flags & 0x8:
+                    blob = dobj.decompress(data[start:start + csize], cap + 1)
+                    offset = start + csize
+                else:
+                    chunk = data[start:]
+                    blob = dobj.decompress(chunk, cap + 1)
+                    consumed = len(chunk) - len(dobj.unused_data)
+                    offset = start + consumed
+                    if data[offset:offset + 4] == b"PK\x07\x08":
+                        offset += 16
+                    elif dobj.eof:
+                        offset += 12
+            except zlib.error:
+                if is_candidate:
+                    uninspectable.append((name, "deflate stream is corrupt"))
+                break
+        else:
+            if is_candidate:
+                uninspectable.append((name, f"compression method {method} is "
+                                            "not supported"))
+            if csize == 0 or flags & 0x8:
+                break
+            offset = start + csize
+            continue
+        if blob is None:
+            break
+        if len(blob) > cap:
+            skipped.append((name, f"entry grew past the {cap}-byte per-entry "
+                                  "cap while being inflated"))
+            continue
+        inflated += len(blob)
+        if name.lower().endswith(".pkl") or blob[:1] == b"\x80":
+            members.append((name, blob))
+    return members, uninspectable, skipped
+
+
 def _inspect_zip(data: bytes, path: str, depth: int,
                  limits: InspectionLimits = DEFAULT_LIMITS):
     """Findings for a zip archive, or None if it is not a readable zip."""
+    members: list = []
+    skipped: list = []
+    uninspectable: list = []
+    cd_failed = False
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
-        return None
-    members = []
-    skipped = []
-    inflated = 0
-    with zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            reason = zip_entry_skip_reason(info, limits)
-            if reason is None and inflated + info.file_size > limits.max_archive_total_bytes:
-                reason = (f"the archive inflation budget of "
-                          f"{limits.max_archive_total_bytes} bytes was already reached")
-            if reason is not None:
-                skipped.append((info.filename, reason))
-                continue
-            try:
-                member = read_zip_entry(zf, info, limits)
-            except Exception:
-                continue
-            if member is None:
-                skipped.append((info.filename,
-                                 "entry grew past the "
-                                 f"{limits.max_archive_entry_bytes}-byte per-entry "
-                                 "cap while being inflated"))
-                continue
-            inflated += len(member)
-            # Only pickle candidates are retained; other entries (raw tensor
-            # shards) are dropped as soon as they are sniffed, so a large
-            # archive's data payload is never held in memory wholesale.
-            if info.filename.lower().endswith(".pkl") or member[:1] == b"\x80":
-                members.append((info.filename, member))
+        zf = None
+        cd_failed = True
+    if zf is not None:
+        inflated = 0
+        with zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                reason = zip_entry_skip_reason(info, limits)
+                if reason is None and inflated + info.file_size > limits.max_archive_total_bytes:
+                    reason = (f"the archive inflation budget of "
+                              f"{limits.max_archive_total_bytes} bytes was already reached")
+                if reason is not None:
+                    skipped.append((info.filename, reason))
+                    continue
+                try:
+                    member = read_zip_entry(zf, info, limits)
+                except Exception:
+                    # Bad CRC, encrypted entry, unsupported method: the
+                    # central-directory reader cannot produce this entry.
+                    # Fall back to walking the local headers instead of
+                    # silently waving the entry through.
+                    cd_failed = True
+                    break
+                if member is None:
+                    skipped.append((info.filename,
+                                     "entry grew past the "
+                                     f"{limits.max_archive_entry_bytes}-byte per-entry "
+                                     "cap while being inflated"))
+                    continue
+                inflated += len(member)
+                # Only pickle candidates are retained; other entries (raw
+                # tensor shards) are dropped as soon as they are sniffed,
+                # so a large archive's data payload is never held in
+                # memory wholesale.
+                if info.filename.lower().endswith(".pkl") or member[:1] == b"\x80":
+                    members.append((info.filename, member))
+    if cd_failed:
+        members, uninspectable, skipped = _walk_zip_local_headers(data, limits)
     findings = _member_findings(members, path, depth, limits)
+    if uninspectable:
+        details = "; ".join(f"{name}: {reason}"
+                            for name, reason in uninspectable[:5])
+        findings.append(Finding(
+            "PICKLE-ARCHIVE-UNINSPECTABLE", "high", path, None,
+            "Archive contains entries that could not be inspected "
+            f"({details}). Content a scanner cannot read inside a "
+            "checkpoint archive is a known evasion shape: encrypted or "
+            "damaged entries sail past central-directory scanners as "
+            "'clean'. Extract the entries and scan them separately, or "
+            "treat the archive as untrusted.",
+            evidence=", ".join(name for name, _ in uninspectable[:5])))
     if skipped:
         findings.append(archive_limit_finding(path, skipped))
     if findings:
@@ -780,7 +1040,7 @@ def _inspect_stream(data: bytes, path: str, depth: int,
             tar_findings = _inspect_tar(data, path, depth, limits)
             if tar_findings is not None:
                 return tar_findings
-    return _judge(_analyze(data, limits=limits), path, limits)
+    return _judge(_analyze_all(data, limits=limits), path, limits)
 
 
 def inspect_pickle_bytes(data: bytes, path: str,

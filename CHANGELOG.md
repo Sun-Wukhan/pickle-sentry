@@ -1,10 +1,13 @@
 # Changelog
 
-## 0.6.0 — 2026-11-30
+## 0.6.0 — 2026-12-04
 
 Torch/numpy invocation detection: the class the 0.5.0 benchmark left
 open (payloads invoking `torch.*` / `numpy.*` globals scored medium
-only, because both prefixes sat in the benign list).
+only, because both prefixes sat in the benign list). Three further
+mechanisms were added before this release shipped (2026-12-04, below
+the benchmark line): concatenated-stream inspection, BUILD
+module-rebinding detection, and tolerant zip reading.
 
 - New rule `PICKLE-INVOKED-ML-GLOBAL` (critical): a torch/numpy global
   is flagged only when a pickle actually *invokes* it via REDUCE /
@@ -26,11 +29,41 @@ only, because both prefixes sat in the benign list).
 - Benchmark re-run on the same corpus (docs/BENCHMARK.md): 76 → 88 of
   96 malicious caught (exactly the 12 torch/numpy files), benign false
   flags unchanged at 5/24 (identical five files, none from the new
-  rule), zero regressions, zero errors. Still missed: the five
-  damaged/encrypted zip variants, the PNG-disguised `bad_pytorch.pt`,
-  `malicious6` (invokes `requests.api.get`), and the builtins
-  stack-chain PoC — all outside this change's scope, stated plainly in
-  the benchmark doc.
+  rule), zero regressions, zero errors.
+- Concatenated streams are now followed: a pickle stream ends at its
+  STOP opcode, and a second stream appended after it was previously
+  invisible. Up to 8 concatenated streams are analysed and judged
+  together, so a benign first stream no longer hides a hostile second
+  one (the `malicious6` shape: a list of short strings, then a payload
+  invoking `requests.api.get`).
+- New rule `PICKLE-MODULE-REBIND` (high; critical when the bound names
+  include eval / exec / builtins and peers): BUILD applied directly to
+  a global value — classically a module object — rewrites that
+  module's attributes during unpickling (the sys-module-override
+  shape). Legitimate pickles BUILD on instances they constructed. The
+  abstract interpreter now tracks dict contents symbolically so the
+  bound names are visible in the finding. The builtins stack-chain
+  itself (a callable assembled via `__import__` / `vars` / `dict.get`)
+  is still not modelled; the rebind that sets it up now is.
+- Tolerant zip reading: when the central-directory reader fails (bad
+  CRC, damaged central directory, unreadable entry), a local-header
+  walker extracts entries directly, ignoring CRCs. Entries that still
+  cannot be read and are pickle-bearing by name (`.pkl`, `.pickle`,
+  `.joblib`, `.pt`, `.pth`, `.bin`) — classically encrypted entries —
+  are reported `PICKLE-ARCHIVE-UNINSPECTABLE` at high instead of
+  sailing through as clean; encrypted non-pickle entries (a
+  password-protected text file) are not flagged.
+- 14 further tests (tests/test_multistream_rebind_zip.py): multi-stream
+  flagging in both orders, a never-executed canary in the second
+  stream, module-rebind critical/high, BUILD on a constructed instance
+  not flagged, bad-CRC and destroyed-central-directory zips still
+  caught, encrypted pickle entry uninspectable, encrypted text entry
+  not flagged. 167 tests total.
+- Final benchmark re-run (docs/BENCHMARK.md): 88 → 95 of 96 malicious
+  caught, benign false flags unchanged at 5/24, zero regressions. The
+  one remaining miss is `bad_pytorch.pt` — an 8-byte file containing
+  only a PNG header, not a pickle stream at all; it is left as a stated
+  miss rather than chased with a special case.
 
 ## 0.5.0 — 2026-11-27
 
